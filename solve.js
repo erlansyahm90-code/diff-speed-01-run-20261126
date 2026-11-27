@@ -3,9 +3,20 @@
 // index.js): the common prefix of lines kept, then the common suffix of the lines left; between them Myers's
 // greedy furthest-reaching search, the deletion preferred when a deletion and an insertion reach the same
 // point, no edge diagonal pruned, every snake followed fully, the first path to reach both ends the script.
-// What is faster here is only the machinery: lines are interned to integer ids in one pass, the search runs on
-// typed arrays with a snapshot of the furthest-reaching array kept per edit count for the walk back, and no
-// string is touched after the id pass until the patch text is built.
+//
+// What is faster here is only the machinery:
+//   - Lines are found by scanning for "\n" with indexOf, never by splitting the text into per-line strings,
+//     and interned to integer ids through a small open-addressing table keyed on the lines' own character
+//     ranges in the source text (hash first, a character-by-character compare on a hit), so no line string
+//     is ever materialised until the patch prints it.
+//   - The search runs on the middle's id slices directly, keeping one small furthest-reaching array per edit
+//     count for the walk back. Its inner loop walks a row's cells left to right carrying each cell's insertion
+//     predecessor into the next cell as its deletion predecessor, so every step reads the row above once; the
+//     row's first and last cells, each with a single possible predecessor, are handled outside the loop.
+//   - A middle empty on one side is the script of the other side's lines alone, the only script the search
+//     can reach there.
+//   - The patch is assembled from parts (op, line body, newline) joined once, the line bodies cut from the
+//     source texts only for the lines the patch actually prints.
 //
 // Lines: a text is cut after every "\n" (the only separator; a "\r" is part of its line), and a last line with
 // no "\n" is a line too. Two lines are equal only as the same code units, the "\n" (or its absence) included:
@@ -17,43 +28,192 @@ const INSERT = 2;
 const CONTEXT = 3;
 const FORMAT = 'makefun-diff/1';
 
-/** A text split into its line bodies (parts between "\n"s), its line count, and the lines' ids. */
-function splitIds(text, map) {
-  const parts = text.split('\n');
-  const np = parts.length;
-  const count = np - 1 + (parts[np - 1] !== '' ? 1 : 0);
-  const ids = new Uint32Array(count);
-  for (let i = 0; i < count; i++) {
-    const s = parts[i];
-    let b = map.get(s);
-    if (b === undefined) {
-      b = map.size;
-      map.set(s, b);
-    }
-    ids[i] = b * 2 + (i < np - 1 ? 0 : 1);
+// ---------------------------------------------------------------- interning
+
+/**
+ * The shared line interner: an open-addressing table from a line body (a character range of one of the two
+ * texts) to its body number. A slot holds the body's hash, its text (0 = old, 1 = new), its start, its length
+ * and its number; an empty slot has length -1. A hash hit is settled by comparing the ranges character by
+ * character, so two bodies share a number only when they are the same code units.
+ */
+class Interner {
+  constructor() {
+    this.cap = 1 << 16;
+    this.mask = this.cap - 1;
+    this.used = 0;
+    this.limit = (this.cap * 7) >> 3; // grow at 7/8 full: probing stays short
+    this.hash = new Uint32Array(this.cap);
+    this.text = new Uint8Array(this.cap);
+    this.start = new Uint32Array(this.cap);
+    this.len = new Int32Array(this.cap).fill(-1);
+    this.num = new Int32Array(this.cap);
+    this.texts = null; // [oldText, newText], set before scanning
   }
-  return { parts, np, count, ids };
+
+  grow() {
+    const cap = this.cap << 1;
+    const hash = new Uint32Array(cap);
+    const text = new Uint8Array(cap);
+    const start = new Uint32Array(cap);
+    const len = new Int32Array(cap).fill(-1);
+    const num = new Int32Array(cap);
+    const mask = cap - 1;
+    for (let s = 0; s < this.cap; s++) {
+      const l = this.len[s];
+      if (l < 0) continue;
+      const h = this.hash[s];
+      let slot = h & mask;
+      while (len[slot] >= 0) slot = (slot + 1) & mask;
+      hash[slot] = h;
+      text[slot] = this.text[s];
+      start[slot] = this.start[s];
+      len[slot] = l;
+      num[slot] = this.num[s];
+    }
+    this.cap = cap;
+    this.mask = mask;
+    this.limit = (cap * 7) >> 3;
+    this.hash = hash;
+    this.text = text;
+    this.start = start;
+    this.len = len;
+    this.num = num;
+  }
+
+  /** The body number of the line body at [start, start + len) of text `which`, interned on first sight. */
+  bodyAt(which, str, start, len) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < len; i++) h = Math.imul(h ^ str.charCodeAt(start + i), 0x01000193);
+    h >>>= 0; // the table stores hashes unsigned; the imul recurrence leaves h signed
+    const hash = this.hash;
+    const lens = this.len;
+    const starts = this.start;
+    const texts = this.text;
+    const mask = this.mask;
+    let slot = h & mask;
+    for (;;) {
+      const l = lens[slot];
+      if (l < 0) {
+        if (this.used >= this.limit) {
+          this.grow();
+          return this.bodyAt(which, str, start, len);
+        }
+        hash[slot] = h;
+        texts[slot] = which;
+        starts[slot] = start;
+        lens[slot] = len;
+        const num = this.used++;
+        this.num[slot] = num;
+        return num;
+      }
+      if (l === len && hash[slot] === h) {
+        const other = this.texts[texts[slot]];
+        const os = starts[slot];
+        let same = true;
+        for (let i = 0; i < len; i++) {
+          if (other.charCodeAt(os + i) !== str.charCodeAt(start + i)) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return this.num[slot];
+      }
+      slot = (slot + 1) & mask;
+    }
+  }
 }
 
 /**
- * The middle's edit runs, pushed onto `runs` as { kind, count }: Myers's greedy search over the id arrays
- * A[aOff .. aOff+aLen) and B[bOff .. bOff+bLen), positions kept as the reference keeps them (oldPos the last
- * old line consumed, -1 for none; a diagonal k = oldPos - newPos). One Int32Array snapshot of the furthest
- * oldPos per diagonal is kept per edit count d (the value -2 marks a diagonal no path reaches), and the walk
- * back re-derives each step's predecessor by the search's own choice rule, so the script is the reference's.
+ * One text scanned into line ids: count, the ids, and each line's body start and length in the text (for the
+ * patch to print from). The scan walks "\n"s with indexOf; a line's body excludes its "\n", and the id folds
+ * the "\n"'s presence in as the body's number doubled, plus one for a last line without one.
+ */
+function scanText(interner, which, str) {
+  const n0 = str.length;
+  let cap = 1024;
+  let ids = new Uint32Array(cap);
+  let starts = new Uint32Array(cap);
+  let lens = new Uint32Array(cap);
+  let count = 0;
+  let pos = 0;
+  while (pos < n0) {
+    const nl = str.indexOf('\n', pos);
+    const end = nl < 0 ? n0 : nl;
+    if (count === cap) {
+      cap <<= 1;
+      const nIds = new Uint32Array(cap);
+      nIds.set(ids);
+      ids = nIds;
+      const nStarts = new Uint32Array(cap);
+      nStarts.set(starts);
+      starts = nStarts;
+      const nLens = new Uint32Array(cap);
+      nLens.set(lens);
+      lens = nLens;
+    }
+    const len = end - pos;
+    const body = interner.bodyAt(which, str, pos, len);
+    ids[count] = body * 2 + (nl < 0 ? 1 : 0);
+    starts[count] = pos;
+    lens[count] = len;
+    count++;
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+  return { count, ids, starts, lens, bareLast: n0 > 0 && str.charCodeAt(n0 - 1) !== 10 };
+}
+
+// ---------------------------------------------------------------- the search
+
+/** Runs are collected in two flat arrays (kind, count) with a length, grown by doubling. */
+function makeRuns() {
+  return { kind: new Int32Array(8192), count: new Int32Array(8192), len: 0 };
+}
+function pushRun(runs, kind, count) {
+  if (runs.len === runs.kind.length) {
+    const k = new Int32Array(runs.kind.length << 1);
+    k.set(runs.kind);
+    runs.kind = k;
+    const c = new Int32Array(runs.count.length << 1);
+    c.set(runs.count);
+    runs.count = c;
+  }
+  runs.kind[runs.len] = kind;
+  runs.count[runs.len] = count;
+  runs.len++;
+}
+
+/**
+ * The middle's edit runs when one side is empty: the search there can only ever insert (or only delete),
+ * so its script is the other side's lines in one run. (Both empty never reaches here.)
+ */
+function oneSided(aLen, bLen, runs) {
+  if (aLen === 0) pushRun(runs, INSERT, bLen);
+  else pushRun(runs, DELETE, aLen);
+}
+
+/**
+ * The middle's edit runs: Myers's greedy search over the id slices A[aOff .. aOff+aLen) and
+ * B[bOff .. bOff+bLen), one furthest-reaching array kept per edit count d (the value -2 marks a diagonal no
+ * path reaches), and the walk back re-deriving each step's predecessor by the search's own choice rule, so
+ * the script is the reference's. Within a row, cells are indexed by j = k + d; the loop carries the row
+ * above's cell j into cell j + 2 as its deletion predecessor.
  */
 function middleRuns(A, aOff, aLen, B, bOff, bLen, runs) {
-  if (aLen === 0 && bLen === 0) return;
+  const As = A.subarray(aOff, aOff + aLen);
+  const Bs = B.subarray(bOff, bOff + bLen);
+  const aL1 = aLen - 1;
+  const bL1 = bLen - 1;
   const snaps = [];
   // d = 0: the snake from the first lines.
   let x = -1;
   let y = -1;
-  while (x + 1 < aLen && y + 1 < bLen && A[aOff + x + 1] === B[bOff + y + 1]) {
+  while (x < aL1 && y < bL1 && As[x + 1] === Bs[y + 1]) {
     x++;
     y++;
   }
-  if (x + 1 >= aLen && y + 1 >= bLen) {
-    if (x + 1 > 0) runs.push({ kind: KEEP, count: x + 1 });
+  if (x >= aL1 && y >= bL1) {
+    if (x + 1 > 0) pushRun(runs, KEEP, x + 1);
     return;
   }
   const v0 = new Int32Array(1);
@@ -65,36 +225,76 @@ function middleRuns(A, aOff, aLen, B, bOff, bLen, runs) {
   outer: for (let d = 1; ; d++) {
     const prev = snaps[d - 1];
     const cur = new Int32Array(2 * d + 1);
-    for (let k = -d; k <= d; k += 2) {
-      const pDel = k - 1 >= 1 - d ? prev[k + d - 2] : -2;
-      const pIns = k + 1 <= d - 1 ? prev[k + d] : -2;
-      const canDel = pDel !== -2 && pDel + 1 < aLen;
-      const canIns = pIns !== -2 && pIns - k < bLen;
-      if (!canDel && !canIns) {
-        cur[k + d] = -2;
-        continue;
-      }
-      const byDel = canDel ? pDel + 1 : -2;
-      const byIns = canIns ? pIns : -2;
-      let cx = byDel >= byIns ? byDel : byIns;
-      let cy = cx - k;
-      while (cx + 1 < aLen && cy + 1 < bLen && A[aOff + cx + 1] === B[bOff + cy + 1]) {
-        cx++;
-        cy++;
-      }
-      cur[k + d] = cx;
-      if (cx + 1 >= aLen && cy + 1 >= bLen) {
-        D = d;
-        kEnd = k;
-        xEnd = cx;
-        snaps.push(cur);
-        break outer;
-      }
+    const twoD = 2 * d;
+    // j = 0 (k = -d): the only predecessor is the insertion from the row above's first cell.
+    {
+      const pIns = prev[0];
+      if (pIns !== -2 && pIns + d < bLen) {
+        let cx = pIns;
+        let cy = cx + d;
+        while (cx < aL1 && cy < bL1 && As[cx + 1] === Bs[cy + 1]) {
+          cx++;
+          cy++;
+        }
+        cur[0] = cx;
+        if (cx >= aL1 && cy >= bL1) {
+          D = d;
+          kEnd = -d;
+          xEnd = cx;
+          snaps.push(cur);
+          break outer;
+        }
+      } else cur[0] = -2;
+    }
+    let pDel = prev[0];
+    for (let j = 2; j < twoD; j += 2) {
+      const pIns = prev[j];
+      const canDel = pDel !== -2 && pDel < aL1;
+      const canIns = pIns !== -2 && pIns - j + d < bLen;
+      if (canDel || canIns) {
+        const byDel = canDel ? pDel + 1 : -2;
+        const byIns = canIns ? pIns : -2;
+        let cx = byDel >= byIns ? byDel : byIns;
+        let cy = cx - j + d;
+        while (cx < aL1 && cy < bL1 && As[cx + 1] === Bs[cy + 1]) {
+          cx++;
+          cy++;
+        }
+        cur[j] = cx;
+        if (cx >= aL1 && cy >= bL1) {
+          D = d;
+          kEnd = j - d;
+          xEnd = cx;
+          snaps.push(cur);
+          break outer;
+        }
+      } else cur[j] = -2;
+      pDel = pIns;
+    }
+    // j = 2d (k = d): the only predecessor is the deletion; pDel now holds the row above's last cell.
+    {
+      if (pDel !== -2 && pDel < aL1) {
+        let cx = pDel + 1;
+        let cy = cx - d;
+        while (cx < aL1 && cy < bL1 && As[cx + 1] === Bs[cy + 1]) {
+          cx++;
+          cy++;
+        }
+        cur[twoD] = cx;
+        if (cx >= aL1 && cy >= bL1) {
+          D = d;
+          kEnd = d;
+          xEnd = cx;
+          snaps.push(cur);
+          break outer;
+        }
+      } else cur[twoD] = -2;
     }
     snaps.push(cur);
   }
   // The walk back from (D, kEnd): each step's snake, then its one edit, back to the d = 0 snake.
-  const rev = [];
+  const revKind = [];
+  const revCount = [];
   let bx = xEnd;
   let bk = kEnd;
   for (let d = D; d >= 1; d--) {
@@ -115,8 +315,12 @@ function middleRuns(A, aOff, aLen, B, bOff, bLen, runs) {
       kind = INSERT;
     }
     const snake = bx - xMove;
-    if (snake > 0) rev.push({ kind: KEEP, count: snake });
-    rev.push({ kind, count: 1 });
+    if (snake > 0) {
+      revKind.push(KEEP);
+      revCount.push(snake);
+    }
+    revKind.push(kind);
+    revCount.push(1);
     if (kind === DELETE) {
       bx = pDel;
       bk -= 1;
@@ -125,18 +329,24 @@ function middleRuns(A, aOff, aLen, B, bOff, bLen, runs) {
       bk += 1;
     }
   }
-  if (bx + 1 > 0) rev.push({ kind: KEEP, count: bx + 1 });
-  for (let i = rev.length - 1; i >= 0; i--) runs.push(rev[i]);
+  if (bx + 1 > 0) {
+    revKind.push(KEEP);
+    revCount.push(bx + 1);
+  }
+  for (let i = revKind.length - 1; i >= 0; i--) pushRun(runs, revKind[i], revCount[i]);
 }
+
+// ---------------------------------------------------------------- the patch
 
 /** makefun-diff 1.0.0's answer for one case's input { old, new }: its patch of the two texts, as one string. */
 export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('makefun-diff: the input is { old, new }, two strings');
   }
-  const map = new Map();
-  const A = splitIds(input.old, map);
-  const B = splitIds(input.new, map);
+  const interner = new Interner();
+  interner.texts = [input.old, input.new];
+  const A = scanText(interner, 0, input.old);
+  const B = scanText(interner, 1, input.new);
   const n = A.count;
   const m = B.count;
   const aIds = A.ids;
@@ -146,81 +356,105 @@ export function run(input) {
   while (prefix < n && prefix < m && aIds[prefix] === bIds[prefix]) prefix++;
   let suffix = 0;
   while (suffix < n - prefix && suffix < m - prefix && aIds[n - 1 - suffix] === bIds[m - 1 - suffix]) suffix++;
-  const runs = [];
-  if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
-  middleRuns(aIds, prefix, n - prefix - suffix, bIds, prefix, m - prefix - suffix, runs);
-  if (suffix > 0) runs.push({ kind: KEEP, count: suffix });
+  const runs = makeRuns();
+  if (prefix > 0) pushRun(runs, KEEP, prefix);
+  const aLen = n - prefix - suffix;
+  const bLen = m - prefix - suffix;
+  if (aLen === 0 && bLen === 0) {
+    // Nothing between the prefix and the suffix.
+  } else if (aLen === 0 || bLen === 0) {
+    oneSided(aLen, bLen, runs);
+  } else {
+    middleRuns(aIds, prefix, aLen, bIds, prefix, bLen, runs);
+  }
+  if (suffix > 0) pushRun(runs, KEEP, suffix);
 
   // The change runs: each a stretch of deletions and insertions between two kept lines, at old line o and new line p.
-  const changes = [];
+  const chO = [];
+  const chP = [];
+  const chD = [];
+  const chI = [];
   let o = 0;
   let p = 0;
   let deleted = 0;
   let inserted = 0;
-  for (let i = 0; i < runs.length; i++) {
-    const r = runs[i];
-    if (r.kind === KEEP) {
-      o += r.count;
-      p += r.count;
+  for (let i = 0; i < runs.len; i++) {
+    const kind = runs.kind[i];
+    const count = runs.count[i];
+    if (kind === KEEP) {
+      o += count;
+      p += count;
       continue;
     }
-    let c = changes.length > 0 ? changes[changes.length - 1] : undefined;
-    if (c === undefined || c.o + c.dels !== o || c.p + c.ins !== p) {
-      c = { o, p, dels: 0, ins: 0 };
-      changes.push(c);
+    const last = chO.length - 1;
+    if (last < 0 || chO[last] + chD[last] !== o || chP[last] + chI[last] !== p) {
+      chO.push(o);
+      chP.push(p);
+      chD.push(0);
+      chI.push(0);
     }
-    if (r.kind === DELETE) {
-      c.dels += r.count;
-      o += r.count;
-      deleted += r.count;
+    if (kind === DELETE) {
+      chD[chD.length - 1] += count;
+      o += count;
+      deleted += count;
     } else {
-      c.ins += r.count;
-      p += r.count;
-      inserted += r.count;
+      chI[chI.length - 1] += count;
+      p += count;
+      inserted += count;
     }
   }
 
-  // The hunks: change runs at most 2 * CONTEXT kept lines apart share one.
-  const hunks = [];
-  for (let i = 0; i < changes.length; i++) {
-    const c = changes[i];
-    const h = hunks.length > 0 ? hunks[hunks.length - 1] : undefined;
-    const prev = h !== undefined && h.length > 0 ? h[h.length - 1] : undefined;
-    if (prev !== undefined && c.o - (prev.o + prev.dels) <= 2 * CONTEXT) h.push(c);
-    else hunks.push([c]);
+  // The hunks: change runs at most 2 * CONTEXT kept lines apart share one. A hunk is a range of change indices.
+  const hunkFrom = [];
+  const hunkTo = [];
+  for (let i = 0; i < chO.length; i++) {
+    const h = hunkFrom.length - 1;
+    if (h >= 0 && i > 0 && chO[i] - (chO[i - 1] + chD[i - 1]) <= 2 * CONTEXT) {
+      hunkTo[h] = i;
+    } else {
+      hunkFrom.push(i);
+      hunkTo.push(i);
+    }
   }
 
-  // A line as the patch writes it: its op, the line, and "%" on a line of its own when it had no "\n".
-  const aParts = A.parts;
-  const aLast = A.np - 1;
-  const bParts = B.parts;
-  const bLast = B.np - 1;
-  const out = [`${FORMAT} old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`];
-  for (let hi = 0; hi < hunks.length; hi++) {
-    const h = hunks[hi];
-    const first = h[0];
-    const last = h[h.length - 1];
-    const oldStart = Math.max(0, first.o - CONTEXT);
-    const newStart = first.p - (first.o - oldStart);
-    const after = Math.min(CONTEXT, n - (last.o + last.dels));
-    const oldEnd = last.o + last.dels + after;
-    const newEnd = last.p + last.ins + after;
+  // The patch text, from parts joined once: a header, then per hunk its "@" line and one entry per line it
+  // covers — the op, the line's body cut from its text, and its newline (plus "%" for a text's bare last line).
+  const out = [`${FORMAT} old=${n} new=${m} hunks=${hunkFrom.length} deleted=${deleted} inserted=${inserted}\n`];
+  const aStarts = A.starts;
+  const aLens = A.lens;
+  const bStarts = B.starts;
+  const bLens = B.lens;
+  const oldText = input.old;
+  const newText = input.new;
+  for (let hi = 0; hi < hunkFrom.length; hi++) {
+    const f = hunkFrom[hi];
+    const l = hunkTo[hi];
+    const oldStart = Math.max(0, chO[f] - CONTEXT);
+    const newStart = chP[f] - (chO[f] - oldStart);
+    const after = Math.min(CONTEXT, n - (chO[l] + chD[l]));
+    const oldEnd = chO[l] + chD[l] + after;
+    const newEnd = chP[l] + chI[l] + after;
     out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
     let at = oldStart;
-    for (let ci = 0; ci < h.length; ci++) {
-      const c = h[ci];
-      for (; at < c.o; at++) out.push(at < aLast ? `=${aParts[at]}\n` : `=${aParts[at]}\n%\n`);
-      for (let i = 0; i < c.dels; i++) {
-        const idx = c.o + i;
-        out.push(idx < aLast ? `-${aParts[idx]}\n` : `-${aParts[idx]}\n%\n`);
+    for (let ci = f; ci <= l; ci++) {
+      for (; at < chO[ci]; at++) {
+        out.push('=', oldText.substring(aStarts[at], aStarts[at] + aLens[at]), at === n - 1 && A.bareLast ? '\n%\n' : '\n');
       }
-      for (let i = 0; i < c.ins; i++) {
-        const idx = c.p + i;
-        out.push(idx < bLast ? `+${bParts[idx]}\n` : `+${bParts[idx]}\n%\n`);
+      const co = chO[ci];
+      for (let i = 0; i < chD[ci]; i++) {
+        const idx = co + i;
+        out.push('-', oldText.substring(aStarts[idx], aStarts[idx] + aLens[idx]), idx === n - 1 && A.bareLast ? '\n%\n' : '\n');
       }
-      at = c.o + c.dels;
+      const cp = chP[ci];
+      for (let i = 0; i < chI[ci]; i++) {
+        const idx = cp + i;
+        out.push('+', newText.substring(bStarts[idx], bStarts[idx] + bLens[idx]), idx === m - 1 && B.bareLast ? '\n%\n' : '\n');
+      }
+      at = co + chD[ci];
     }
-    for (; at < oldEnd; at++) out.push(at < aLast ? `=${aParts[at]}\n` : `=${aParts[at]}\n%\n`);
+    for (; at < oldEnd; at++) {
+      out.push('=', oldText.substring(aStarts[at], aStarts[at] + aLens[at]), at === n - 1 && A.bareLast ? '\n%\n' : '\n');
+    }
   }
   return out.join('');
 }
