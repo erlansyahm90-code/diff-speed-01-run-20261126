@@ -9,10 +9,14 @@
 //     and interned to integer ids through a small open-addressing table keyed on the lines' own character
 //     ranges in the source text (hash first, a character-by-character compare on a hit), so no line string
 //     is ever materialised until the patch prints it.
-//   - The search runs on the middle's id slices directly, keeping one small furthest-reaching array per edit
-//     count for the walk back. Its inner loop walks a row's cells left to right carrying each cell's insertion
-//     predecessor into the next cell as its deletion predecessor, so every step reads the row above once; the
-//     row's first and last cells, each with a single possible predecessor, are handled outside the loop.
+//   - The search and its walk back run in a small WebAssembly kernel (AssemblyScript; its bytes ride in
+//     wasm-bytes.js as base64; it exports its memory and one function, diff). The kernel first tries the
+//     search banded to the diagonals |k| <= 384 under an exactness safeguard — it refuses whenever the
+//     frontier presses on the band edge, the winning path strays within two diagonals of it, or the end is
+//     not reached — then tries a doubled band, and the unbounded search runs last, so a banded answer is
+//     never trusted on its own say-so. Should the kernel be unavailable or refuse outright, the same search
+//     in plain JS below (one furthest-reaching array kept per edit count) answers instead, byte for byte
+//     the same.
 //   - A middle empty on one side is the script of the other side's lines alone, the only script the search
 //     can reach there.
 //   - The patch is assembled from parts (op, line body, newline) joined once, the line bodies cut from the
@@ -27,6 +31,60 @@ const DELETE = 1;
 const INSERT = 2;
 const CONTEXT = 3;
 const FORMAT = 'makefun-diff/1';
+
+// ---------------------------------------------------------------- the WASM kernel
+
+import { WASM_B64 } from './wasm-bytes.js';
+
+/** Id-array and run-output slots in the kernel's memory, in i32 units (bytes 1 MiB, 2 MiB and 3 MiB). */
+const A_OFF_I32 = (1 << 20) / 4;
+const B_OFF_I32 = (2 << 20) / 4;
+const OUT_I32 = (3 << 20) / 4;
+/** The most lines of one text the kernel's id slots hold; a longer middle takes the JS search. */
+const WASM_MAX_LINES = A_OFF_I32;
+/** The band's half width for the kernel's first attempt; 0 would mean unbounded only. */
+const BAND_W = 384;
+
+let wasmDiff = null;
+let wasmMemory = null;
+try {
+  const bytes = Buffer.from(WASM_B64, 'base64');
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  wasmMemory = instance.exports.memory;
+  wasmDiff = instance.exports.diff;
+  // The kernel's id slots start at byte 1 MiB; grow the memory past its arena base (byte 8 MiB) up front.
+  const needPages = 160;
+  const curPages = wasmMemory.buffer.byteLength / 65536;
+  if (curPages < needPages) wasmMemory.grow(needPages - curPages);
+} catch (e) {
+  wasmDiff = null;
+  wasmMemory = null;
+}
+
+/**
+ * The middle's edit runs from the WASM kernel: the middle's ids copied into its memory, diff called (the
+ * banded attempt first, a doubled band on its refusal, the unbounded search last), the runs read back out.
+ * Returns false when the
+ * kernel cannot answer (unavailable, a middle too long for its slots, or a refusal), leaving the caller to
+ * run the JS search — the runs are the reference's either way.
+ */
+function middleWasm(A, aOff, aLen, B, bOff, bLen, runs) {
+  if (wasmDiff === null || aLen > WASM_MAX_LINES || bLen > WASM_MAX_LINES) return false;
+  try {
+    let mem = new Int32Array(wasmMemory.buffer);
+    mem.set(A.subarray(aOff, aOff + aLen), A_OFF_I32);
+    mem.set(B.subarray(bOff, bOff + bLen), B_OFF_I32);
+    let rn = wasmDiff(aLen, bLen, BAND_W);
+    if (rn === -1) rn = wasmDiff(aLen, bLen, BAND_W * 2);
+    if (rn === -1) rn = wasmDiff(aLen, bLen, 0);
+    if (rn < 0) return false;
+    mem = new Int32Array(wasmMemory.buffer);
+    for (let i = 0; i < rn; i++) pushRun(runs, mem[OUT_I32 + 2 * i], mem[OUT_I32 + 2 * i + 1]);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
 
 // ---------------------------------------------------------------- interning
 
@@ -82,8 +140,17 @@ class Interner {
 
   /** The body number of the line body at [start, start + len) of text `which`, interned on first sight. */
   bodyAt(which, str, start, len) {
-    let h = 0x811c9dc5;
-    for (let i = 0; i < len; i++) h = Math.imul(h ^ str.charCodeAt(start + i), 0x01000193);
+    // The hash samples the body (its length and five spread characters) instead of walking it: a slot's
+    // stored body is still settled character by character on a hit, so two bodies share a number only when
+    // they are the same code units — the sample only decides where to probe.
+    let h = 0x811c9dc5 ^ len;
+    if (len > 0) {
+      h = Math.imul(h ^ str.charCodeAt(start), 0x01000193);
+      h = Math.imul(h ^ str.charCodeAt(start + (len >> 2)), 0x01000193);
+      h = Math.imul(h ^ str.charCodeAt(start + (len >> 1)), 0x01000193);
+      h = Math.imul(h ^ str.charCodeAt(start + ((3 * len) >> 2)), 0x01000193);
+      h = Math.imul(h ^ str.charCodeAt(start + len - 1), 0x01000193);
+    }
     h >>>= 0; // the table stores hashes unsigned; the imul recurrence leaves h signed
     const hash = this.hash;
     const lens = this.len;
@@ -364,7 +431,7 @@ export function run(input) {
     // Nothing between the prefix and the suffix.
   } else if (aLen === 0 || bLen === 0) {
     oneSided(aLen, bLen, runs);
-  } else {
+  } else if (!middleWasm(aIds, prefix, aLen, bIds, prefix, bLen, runs)) {
     middleRuns(aIds, prefix, aLen, bIds, prefix, bLen, runs);
   }
   if (suffix > 0) pushRun(runs, KEEP, suffix);
